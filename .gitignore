@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# PyInstaller / 构建产物
+build/
+dist/
+*.spec
+
+# 本地运行数据与测试临时目录
+data/
+_test_tmp/
+_old_data/
+_old_scores/
+
+# 本地工具与 IDE
+.workbuddy/
+.vscode/
+.idea/
+*.log

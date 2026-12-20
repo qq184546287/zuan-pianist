@@ -1,0 +1,6 @@
+# 运行依赖（图形界面）
+PySide6-Essentials==6.12.1
+
+# 开发 / 打包依赖
+pyinstaller==6.22.3
+pillow==13.0.0
