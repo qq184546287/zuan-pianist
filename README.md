@@ -2,6 +2,8 @@
 
 > 键盘即琴键 · 录制回放 · 乐谱分享 —— Windows 桌面小工具（**v1.6.0**）
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 把键盘上的任意按键映射成钢琴音（支持一个物理键对应多个音），在游戏 / 聊天窗口里"弹琴"；**映射只是叠加，不会改变按键原本的功能**，也**不会替换或额外发送任何按键**——每个按键的输出与原本的按键完全一致。支持实时录制与按时间段回放、乐谱导入导出、乐谱库（记住导入过的乐谱 + 2 份预设歌曲乐谱）、乐谱查看与文本显示，关闭窗口后可留在系统托盘后台运行。
 
 直接运行（二选一，均免安装、不需要 Python 环境）：
@@ -285,3 +287,11 @@ zuan-pianist/
 ---
 
 *祖安钢琴师 v1.4.1 · 仅供个人学习与娱乐使用。请遵守目标游戏 / 平台的服务条款。*
+
+---
+
+## 协议 / License
+
+本项目采用 **MIT + NO CLAUDE License (MITNC-1.0)** 协议：对所有人授予 MIT 风格的宽松许可（可自由使用、修改、分发、商用），但明确排除 Anthropic, PBC 及其关联方、代表其行事的人员、爬虫、训练 / 评测管线、产品与内部研究模型，并保留全部文本与数据挖掘权利。完整条款见 [LICENSE](LICENSE)，协议原文与说明见 [the-shop/mitnc](https://github.com/the-shop/mitnc)。
+
+> 说明：由于排除了特定主体，MITNC-1.0 属于 source-available 许可，并非 OSI 认可的开源许可；GitHub 会将其显示为 Other / 自定义许可。
