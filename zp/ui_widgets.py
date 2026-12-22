@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QPushButton, QSizePolicy, QWidget
 
 from . import keys
@@ -313,4 +313,173 @@ class KeyboardWidget(QWidget):
                 painter.setFont(font)
                 painter.setPen(text_color)
                 painter.drawText(rect, Qt.AlignHCenter | Qt.AlignVCenter, label)
+        painter.end()
+
+
+# ---------------------------------------------------------------- 练习模式文本视图
+class PracticeTextView(QWidget):
+    """练习模式的乐谱文本视图：逐键高亮「已完成 / 当前 / 待弹」，弹错时当前字符闪红。
+
+    ``set_content(tokens)`` 传入每个按键的显示符号（如 "g" / "␣" / "↵"），
+    ``set_state(index, flash)`` 设置已完成数量（index 即当前待弹步骤）与是否闪红。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._tokens: list[str] = []
+        self._index = 0
+        self._flash = False
+        self._font_px = 21
+        self._placements: list[tuple[float, float, float, float]] = []
+        self._content_height = 0.0
+        self._scroll_y = 0.0
+        self._layout_width = -1
+        self._layout_px = -1
+        self.setMinimumHeight(150)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setFocusPolicy(Qt.NoFocus)
+
+    # ------------------------------------------------------------ 对外属性
+    @property
+    def index(self) -> int:
+        return self._index
+
+    @property
+    def flash(self) -> bool:
+        return self._flash
+
+    def tokens(self) -> list[str]:
+        return list(self._tokens)
+
+    # ------------------------------------------------------------ 状态
+    def set_content(self, tokens):
+        self._tokens = [str(t) for t in (tokens or [])]
+        self._index = 0
+        self._flash = False
+        self._scroll_y = 0.0
+        self._relayout()
+        self._ensure_visible()
+        self.update()
+
+    def set_state(self, index: int, flash: bool = False):
+        try:
+            idx = int(index)
+        except Exception:
+            idx = 0
+        self._index = max(0, min(idx, len(self._tokens)))
+        self._flash = bool(flash)
+        self._ensure_visible()
+        self.update()
+
+    # ------------------------------------------------------------ 布局
+    def _make_font(self) -> QFont:
+        font = QFont("Consolas")
+        font.setStyleHint(QFont.Monospace)
+        font.setPixelSize(self._font_px)
+        return font
+
+    def _line_height(self) -> float:
+        return QFontMetricsF(self._make_font()).height() + 9.0
+
+    def _relayout(self):
+        w = float(max(self.width(), 1))
+        font = self._make_font()
+        fm = QFontMetricsF(font)
+        line_h = fm.height() + 9.0
+        margin = 12.0
+        pad_x = 3.0
+        cell_min = fm.horizontalAdvance("M") * 0.86
+        x = margin
+        y = margin
+        placements: list[tuple[float, float, float, float]] = []
+        for tok in self._tokens:
+            tw = max(fm.horizontalAdvance(tok), cell_min)
+            cw = tw + pad_x * 2.0
+            if x + cw > w - margin and x > margin:
+                x = margin
+                y += line_h
+            placements.append((x, y + 2.0, cw, line_h - 4.0))
+            x += cw + 1.0
+            if tok == "↵":
+                x = margin
+                y += line_h
+        self._placements = placements
+        self._content_height = (y + line_h + margin) if self._tokens else 0.0
+        self._layout_width = int(w)
+        self._layout_px = self._font_px
+
+    def _ensure_layout(self):
+        if int(max(self.width(), 1)) != self._layout_width or self._layout_px != self._font_px:
+            self._relayout()
+
+    def _ensure_visible(self):
+        if not self._placements:
+            self._scroll_y = 0.0
+            return
+        idx = min(max(self._index, 0), len(self._placements) - 1)
+        _x, y, _cw, ch = self._placements[idx]
+        view_h = float(max(self.height(), 1))
+        margin = 10.0
+        scroll = self._scroll_y
+        if y + ch > scroll + view_h - margin:
+            scroll = y + ch - view_h + margin
+        if y < scroll + margin:
+            scroll = y - margin
+        max_scroll = max(0.0, self._content_height - view_h)
+        self._scroll_y = min(max(0.0, scroll), max_scroll)
+
+    def resizeEvent(self, event):
+        self._relayout()
+        self._ensure_visible()
+        super().resizeEvent(event)
+
+    # ------------------------------------------------------------ 绘制
+    def paintEvent(self, event):
+        self._ensure_layout()
+        self._ensure_visible()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        w = float(self.width())
+        h = float(self.height())
+        frame = QPainterPath()
+        frame.addRoundedRect(QRectF(0.5, 0.5, max(1.0, w - 1.0), max(1.0, h - 1.0)), 10.0, 10.0)
+        painter.fillPath(frame, QColor("#0b0f16"))
+        painter.setPen(QPen(QColor("#222a3c"), 1.0))
+        painter.drawPath(frame)
+
+        if not self._tokens:
+            font = QFont(self.font())
+            font.setPixelSize(13)
+            painter.setFont(font)
+            painter.setPen(QColor("#6e7890"))
+            painter.drawText(self.rect(), Qt.AlignCenter, "（这份乐谱没有可弹奏的按键事件）")
+            painter.end()
+            return
+
+        painter.setClipPath(frame)
+        font = self._make_font()
+        painter.setFont(font)
+        painter.translate(0.0, -self._scroll_y)
+        n = len(self._tokens)
+        for i, (x, y, cw, ch) in enumerate(self._placements):
+            tok = self._tokens[i]
+            rect = QRectF(x, y, cw, ch)
+            bg = None
+            if i < self._index:
+                text_color = QColor("#4fe0a8")
+            elif i == self._index and self._index < n:
+                if self._flash:
+                    bg = QColor("#ff5d62")
+                    text_color = QColor("#1a0608")
+                else:
+                    bg = QColor("#f5c24f")
+                    text_color = QColor("#211604")
+            else:
+                text_color = QColor("#7a869e")
+            if bg is not None:
+                card = QPainterPath()
+                card.addRoundedRect(rect, 6.0, 6.0)
+                painter.fillPath(card, bg)
+            painter.setPen(text_color)
+            painter.drawText(rect, Qt.AlignHCenter | Qt.AlignVCenter, tok)
         painter.end()

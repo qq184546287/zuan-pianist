@@ -864,10 +864,11 @@ class TestKeyboardChordUI(UIBase):
 
     def test_record_page_and_navigation(self):
         w = self.win
-        self.assertEqual(w.pages.count(), 3)
+        self.assertEqual(w.pages.count(), 4)
         self.assertEqual(w.pages.widget(0), w.main_page)
         self.assertEqual(w.pages.widget(1), w.score_page)
         self.assertEqual(w.pages.widget(2), w.record_page)
+        self.assertEqual(w.pages.widget(3), w.practice_page)
         self.assertFalse(w.main_page.isAncestorOf(w.rec_btn))
         self.assertFalse(w.main_page.isAncestorOf(w.rec_tree))
         self.assertFalse(w.main_page.isAncestorOf(w.rec_badge))
@@ -1062,6 +1063,299 @@ class TestMappingSchemeUI(UIBase):
             self.assertEqual(dlg.value(), "新方案")
         finally:
             dlg.close()
+
+
+class TestPracticeUI(UIBase):
+    """练习模式页面：选乐谱 → 临时应用乐谱映射 → 按文本逐键弹奏 → 判定 / 统计 / 恢复原映射。"""
+
+    def _open_practice(self, entry_index: int | None = None):
+        w = self.win
+        w.nav_practice_btn.click()
+        self._pump(0.08)
+        self.assertEqual(w.pages.currentIndex(), 3)
+        if entry_index is not None:
+            w.practice_combo.setCurrentIndex(entry_index)
+            self._pump(0.08)
+        return w
+
+    def test_practice_page_and_default_preset(self):
+        w = self.win
+        # 初始未进入练习页：未选择乐谱、开始按钮不可用
+        self.assertEqual(w.pages.count(), 4)
+        self.assertEqual(w.pages.widget(3), w.practice_page)
+        self.assertTrue(w.practice_page.isAncestorOf(w.practice_text))
+        self.assertTrue(w.practice_page.isAncestorOf(w.practice_keyboard))
+        self.assertFalse(w.practice_start_btn.isEnabled())
+        self.assertFalse(w.practice_stop_btn.isEnabled())
+        self.assertFalse(w.main_page.isAncestorOf(w.practice_text))
+        self.assertEqual(w.practice_state_badge.text(), "未开始")
+
+        self._open_practice()
+        self.assertEqual(w.nav_practice_btn.property("current"), True)
+        self.assertEqual(w.nav_main_btn.property("current"), False)
+        self.assertEqual(w.nav_scores_btn.property("current"), False)
+        self.assertEqual(w.nav_record_btn.property("current"), False)
+        # 下拉框：2 份内置预设，默认选中第一份（小星星（诗歌））
+        self.assertEqual(w.practice_combo.count(), 2)
+        self.assertEqual(w.practice_combo.currentData(), "preset_poem")
+        self.assertEqual(w.practice_score_badge.text(), "2 份可选")
+        sc = w.practice_score
+        self.assertEqual(sc.name, "小星星（诗歌）")
+        self.assertIn("小星星", w.practice_title.text())
+        self.assertIn("42 个可弹字符", w.practice_meta.text())
+        self.assertEqual(w.practice_progress_badge.text(), "0 / 42")
+        sess = w.practice_session
+        self.assertEqual(sess.total, 42)
+        self.assertEqual(w.practice_text.tokens(), [s.char for s in sess.steps])
+        self.assertEqual(w.practice_text.index, 0)
+        self.assertFalse(w.practice_text.flash)
+        # 左侧显示乐谱按键配置；右侧键盘按乐谱映射高亮
+        map_text = w.practice_map_edit.toPlainText()
+        self.assertIn("A  →  G3 · B3 · D4 · G4", map_text)
+        self.assertEqual(w.practice_map_info.text(), "共 %d 键" % len(sc.mapping))
+        self.assertEqual(w.practice_keyboard._mapping, {int(k): list(v) for k, v in sc.mapping.items()})
+        self.assertIsNone(w.practice_keyboard._selected)
+        # 未开始：不碰引擎与用户映射
+        self.assertFalse(w.practice_running)
+        self.assertFalse(w.engine.practice_active)
+        self.assertFalse(w.engine.enabled)
+        self.assertTrue(w.practice_start_btn.isEnabled())
+        self.assertFalse(w.practice_stop_btn.isEnabled())
+        self.assertTrue(w.practice_combo.isEnabled())
+        self.assertIn("开始练习", w.practice_next.text())
+
+    def test_start_applies_score_mapping_then_restores_after_completion(self):
+        w = self._open_practice()
+        w.show(); self._pump(0.05)
+        sc = w.practice_score
+        sess = w.practice_session
+        orig_mapping = {k: list(v) for k, v in w.mapping.items()}
+        self.assertFalse(w.engine.enabled)
+
+        w.practice_start_btn.click(); self._pump(0.05)
+        self.assertTrue(w.practice_running)
+        self.assertTrue(w.engine.practice_active)
+        self.assertTrue(w.engine.enabled)                       # 自动启用映射以发声
+        self.assertEqual(w.practice_state_badge.text(), "进行中")
+        self.assertEqual(w.practice_badge.text(), "进行中")
+        self.assertFalse(w.practice_start_btn.isEnabled())
+        self.assertTrue(w.practice_stop_btn.isEnabled())
+        self.assertFalse(w.practice_combo.isEnabled())
+        # 引擎绑定了乐谱配置，但用户保存的映射完全没变（也不改配置文件里的 mapping）
+        self.assertEqual(w.engine._phys[0x41], tuple(sc.mapping[0x41]))
+        self.assertEqual(w.engine._phys[0x47], tuple(sc.mapping[0x47]))
+        self.assertEqual(w.mapping, orig_mapping)
+        self.assertEqual(w.cfg.mapping, {k: list(v) for k, v in orig_mapping.items() if v})
+        # 下一步提示与键盘高亮
+        first = sess.steps[0]
+        self.assertEqual(w.practice_keyboard._selected, first.vk)
+        self.assertIn("下一个按键：%s" % first.key, w.practice_next.text())
+        self.assertIn("→", w.practice_next.text())
+
+        # 按错：不前进、错误 +1、当前字符闪红、状态栏提示
+        wrong_vk = 0x51                                        # Q 不在小星星映射里
+        self.assertNotIn(wrong_vk, sc.mapping)
+        self._press(wrong_vk, 0.01); self._pump(0.06)
+        self.assertEqual(sess.index, 0)
+        self.assertEqual(sess.errors, 1)
+        self.assertEqual(w.practice_text.index, 0)
+        self.assertTrue(w.practice_text.flash)
+        self.assertEqual(w.practice_keyboard._selected, first.vk)
+        self.assertIn("弹错", w.status_label.text())
+        self.assertIn("错误 1 次", w.practice_stats.text())
+        self.assertEqual(w.practice_progress_badge.text(), "0 / 42")
+        self._pump(0.25)
+        self.assertFalse(w.practice_text.flash)                # 闪红自动恢复
+
+        # 逐键弹对：每对一个前进一步，键盘高亮跟着走
+        for i, step in enumerate(list(sess.steps)):
+            self._press(step.vk, 0.008); self._pump(0.04)
+            if i == 0:
+                self.assertEqual(w.practice_text.index, 1)
+                self.assertFalse(w.practice_text.flash)
+                self.assertIn("弹对了", w.status_label.text())
+                self.assertEqual(w.practice_keyboard._selected, sess.steps[1].vk)
+            if i == 4:
+                self.assertEqual(w.practice_progress_badge.text(), "5 / 42")
+
+        # 全部弹完：完成结算 + 自动恢复原映射与映射开关
+        self.assertTrue(sess.finished)
+        self.assertFalse(sess.running)
+        self.assertFalse(w.practice_running)
+        self.assertFalse(w.engine.practice_active)
+        self.assertFalse(w.engine.enabled)                     # 恢复为练习前的旁路状态
+        self.assertEqual(w.enable_btn.property("on"), False)
+        self.assertEqual(w.engine._phys[0x41], tuple(orig_mapping[A]))
+        self.assertEqual(w.engine._phys[0x4B], ())              # K：恢复为原映射（未映射）
+        self.assertEqual(w.mapping, orig_mapping)
+        self.assertEqual(w.practice_state_badge.text(), "已完成")
+        self.assertEqual(w.practice_progress_badge.text(), "42 / 42")
+        self.assertEqual(w.practice_text.index, 42)
+        self.assertEqual(sess.errors, 1)
+        self.assertAlmostEqual(sess.accuracy, 100.0 * 42 / 43, places=3)
+        self.assertFalse(w.practice_result.isHidden())
+        result = w.practice_result.text()
+        self.assertIn("完成《小星星（诗歌）》", result)
+        self.assertIn("错误 1 次", result)
+        self.assertIn("评级 A", result)
+        self.assertIn("正确率", w.practice_stats.text())
+        self.assertIn("42 / 42", w.practice_stats.text())
+        self.assertIn("全部 42 个按键已弹完", w.practice_next.text())
+        self.assertTrue(w.practice_start_btn.isEnabled())
+        self.assertIn("重新开始", w.practice_start_btn.text())
+        self.assertFalse(w.practice_stop_btn.isEnabled())
+        self.assertTrue(w.practice_combo.isEnabled())
+        self.assertEqual(w.practice_keyboard._mapping, {int(k): list(v) for k, v in sc.mapping.items()})
+        self.assertIsNone(w.practice_keyboard._selected)
+        self.assertIn("评级 A", w.status_label.text())
+
+    def test_manual_stop_hotkeys_and_restore_previous_enabled(self):
+        w = self.win
+        w.enable_btn.click(); self._pump(0.05)                 # 练习前：映射已启用
+        self.assertTrue(w.engine.enabled)
+        orig_mapping = {k: list(v) for k, v in w.mapping.items()}
+        self._open_practice()
+        sc = w.practice_score
+        sess = w.practice_session
+
+        # 手动结束：停在 2 / 42，恢复为「启用」状态
+        w.practice_start_btn.click(); self._pump(0.05)
+        for step in sess.steps[:2]:
+            self._press(step.vk, 0.008); self._pump(0.045)
+        self.assertEqual(sess.index, 2)
+        w.practice_stop_btn.click(); self._pump(0.06)
+        self.assertFalse(w.practice_running)
+        self.assertFalse(sess.running)
+        self.assertFalse(sess.finished)
+        self.assertFalse(w.engine.practice_active)
+        self.assertTrue(w.engine.enabled)                      # 恢复为练习前的启用状态
+        self.assertTrue(w.enable_btn.property("on"))
+        self.assertEqual(w.engine._phys[0x41], tuple(orig_mapping[A]))
+        self.assertEqual(w.practice_state_badge.text(), "已结束")
+        self.assertEqual(w.practice_text.index, 2)
+        self.assertEqual(w.practice_progress_badge.text(), "2 / 42")
+        self.assertIn("已结束练习", w.practice_result.text())
+        self.assertIn("完成 2 / 42", w.practice_result.text())
+        self.assertTrue(w.practice_start_btn.isEnabled())
+        self.assertIn("重新开始", w.practice_start_btn.text())
+        self.assertIn("暂停在 2 / 42", w.practice_next.text())
+        self.assertIsNone(w.practice_keyboard._selected)
+
+        # Esc 结束：全局钩子上报 stop_playback → 界面结束练习（不吞键）
+        w.practice_start_btn.click(); self._pump(0.05)
+        self.assertTrue(w.practice_running)
+        self._press(keys.VK_ESCAPE, 0.01); self._pump(0.12)
+        self.assertFalse(w.practice_running)
+        self.assertFalse(w.engine.practice_active)
+        self.assertTrue(w.engine.enabled)
+        self.assertEqual(w.practice_state_badge.text(), "未开始")   # 还没按对/按错任何键
+
+        # F9 结束
+        w.practice_start_btn.click(); self._pump(0.05)
+        step = w.practice_session.steps[0]
+        self._press(step.vk, 0.008); self._pump(0.045)
+        self.assertEqual(w.practice_session.index, 1)
+        self._press(keys.VK_F9, 0.01); self._pump(0.12)
+        self.assertFalse(w.practice_running)
+        self.assertEqual(w.practice_state_badge.text(), "已结束")
+        self.assertEqual(w.engine._phys[0x41], tuple(orig_mapping[A]))
+
+        # 练习中离开页面：自动结束并恢复映射
+        w.practice_start_btn.click(); self._pump(0.05)
+        self.assertTrue(w.practice_running)
+        w.nav_main_btn.click(); self._pump(0.06)
+        self.assertEqual(w.pages.currentIndex(), 0)
+        self.assertFalse(w.practice_running)
+        self.assertFalse(w.engine.practice_active)
+        self.assertEqual(w.engine._phys[0x41], tuple(orig_mapping[A]))
+        self.assertTrue(w.engine.enabled)
+        self.assertEqual(w.practice_keyboard._mapping, {int(k): list(v) for k, v in sc.mapping.items()})
+        self.assertTrue(w.scheme_save_btn.isEnabled())         # 其他页面操作恢复可用
+
+    def test_switch_score_and_library_entry(self):
+        w = self._open_practice()
+        # 切换到第 2 份预设（SQL 查询（代码））
+        w.practice_combo.setCurrentIndex(1); self._pump(0.08)
+        self.assertEqual(w.practice_score_id, "preset_code")
+        sc = w.practice_score
+        self.assertEqual(sc.name, "SQL 查询（代码）")
+        self.assertIn("SQL 查询", w.practice_title.text())
+        self.assertEqual(w.practice_session.total, 30)
+        self.assertEqual(w.practice_progress_badge.text(), "0 / 30")
+        self.assertEqual(w.practice_text.tokens(), list(sc.text))
+        self.assertEqual(w.practice_text.tokens()[:6], list("result"))
+        self.assertIn("Num+  →  G3 · B3 · D4", w.practice_map_edit.toPlainText())
+        self.assertEqual(w.practice_state_badge.text(), "未开始")
+        self.assertTrue(w.practice_result.isHidden())
+        self.assertEqual(w.practice_keyboard._mapping, {int(k): list(v) for k, v in sc.mapping.items()})
+
+        # 乐谱库页：未选择时「练习乐谱」不可用；选中后跳转到练习模式并带上所选乐谱
+        w2 = self.win
+        w2._show_page(1); self._pump(0.06)
+        self.assertFalse(w2.lib_practice_btn.isEnabled())
+        w2.lib_list.setCurrentRow(1); self._pump(0.08)          # SQL 查询（代码）
+        self.assertTrue(w2.lib_practice_btn.isEnabled())
+        w2.lib_practice_btn.click(); self._pump(0.08)
+        self.assertEqual(w2.pages.currentIndex(), 3)
+        self.assertEqual(w2.practice_combo.currentData(), "preset_code")
+        self.assertEqual(w2.practice_score.name, "SQL 查询（代码）")
+        self.assertEqual(w2.practice_session.total, 30)
+        self.assertTrue(w2.practice_start_btn.isEnabled())
+
+        # 回到乐谱库选另一份：练习页跟随所选乐谱
+        w2._show_page(1); self._pump(0.06)
+        w2.lib_list.setCurrentRow(0); self._pump(0.08)          # 小星星（诗歌）
+        w2.lib_practice_btn.click(); self._pump(0.08)
+        self.assertEqual(w2.practice_combo.currentData(), "preset_poem")
+        self.assertEqual(w2.practice_session.total, 42)
+
+        # 练习进行中切换下拉（程序化触发）会先结束当前练习并恢复映射
+        orig = {k: list(v) for k, v in w2.mapping.items()}
+        w2.practice_start_btn.click(); self._pump(0.05)
+        self.assertTrue(w2.practice_running)
+        w2.practice_combo.setCurrentIndex(1); self._pump(0.08)
+        self.assertFalse(w2.practice_running)
+        self.assertFalse(w2.engine.practice_active)
+        self.assertEqual(w2.engine._phys[0x41], tuple(orig[A]))
+        self.assertEqual(w2.practice_score.name, "SQL 查询（代码）")
+
+    def test_wrong_key_does_not_advance_and_s_perfect_run(self):
+        w = self._open_practice(1)                              # SQL 查询（共 30 键）
+        sess = w.practice_session
+        w.practice_start_btn.click(); self._pump(0.05)
+        sc = w.practice_score
+        # 未映射的键（如 K）按错：错误 +1
+        self.assertNotIn(0x4B, sc.mapping)
+        self._press(0x4B, 0.008); self._pump(0.06)
+        self.assertEqual(sess.errors, 1)
+        self.assertEqual(sess.index, 0)
+        self.assertTrue(w.practice_text.flash)
+        self._pump(0.25)
+        self.assertFalse(w.practice_text.flash)
+        # 带着 1 次错误把剩余 30 键全部弹对 → 完成后结算为 A 级
+        for step in list(sess.steps):
+            self._press(step.vk, 0.008); self._pump(0.04)
+        self.assertTrue(sess.finished)
+        self.assertFalse(w.practice_running)
+        self.assertEqual(sess.errors, 1)
+        self.assertIn("评级 A", w.practice_result.text())
+        self.assertIn("重新开始", w.practice_start_btn.text())
+        w.practice_start_btn.click(); self._pump(0.05)
+        self.assertEqual((sess.index, sess.errors), (0, 0))
+        self.assertEqual(w.practice_progress_badge.text(), "0 / 30")
+        self.assertTrue(w.practice_result.isHidden())
+        self.assertTrue(w.practice_text.tokens() == list(sc.text))
+        for step in list(sess.steps):
+            self._press(step.vk, 0.008); self._pump(0.04)
+        self.assertTrue(sess.finished)
+        self.assertEqual(sess.errors, 0)
+        self.assertEqual(sess.rating(), "S")
+        self.assertIn("评级 S", w.practice_result.text())
+        self.assertIn("完美", w.practice_result.text())
+        self.assertIn("正确率 100.0%", w.practice_stats.text())
+        self.assertIn("错误 0 次", w.practice_stats.text())
+        self.assertIn("进度 30 / 30", w.practice_stats.text())
+        self.assertEqual(w.practice_state_badge.text(), "已完成")
 
 
 class TestTrayBackground(UIBase):

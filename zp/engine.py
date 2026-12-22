@@ -197,6 +197,7 @@ class Engine:
         # 运行状态（GUI 线程与钩子线程共享，简单赋值在 GIL 下是原子的）
         self.enabled = False
         self.playback_active = False
+        self.practice_active = False   # 练习模式：上报每次物理按键（("practice_key", vk)）
         self.recording = False
         self.local_sound = True
         self.capture = None            # None | ("phys",)
@@ -239,6 +240,9 @@ class Engine:
 
     def set_playback_active(self, value: bool):
         self.playback_active = bool(value)
+
+    def set_practice_active(self, value: bool):
+        self.practice_active = bool(value)
 
     def set_capture(self, capture):
         """capture 为 None / ("phys",)。"""
@@ -319,8 +323,8 @@ class Engine:
                 self._pressed.discard(vk)
             return False
 
-        # ---------- 回放期间：F9 / Esc 请求停止回放（同样不吞键，照常传递）
-        if self.playback_active and vk in (keys.VK_F9, keys.VK_ESCAPE):
+        # ---------- 回放 / 练习期间：F9 / Esc 请求停止（同样不吞键，照常传递）
+        if (self.playback_active or self.practice_active) and vk in (keys.VK_F9, keys.VK_ESCAPE):
             if not is_up:
                 if vk not in self._pressed:
                     self._pressed.add(vk)
@@ -340,15 +344,20 @@ class Engine:
         # ---------- 按下：原按键始终放行，满足条件时叠加触发钢琴音
         was_down = vk in self._pressed
         self._pressed.add(vk)
-        if self.playback_active or not self.enabled:
-            return False
-        notes = self._phys[vk]
-        if not notes:
+        if self.playback_active:
             return False
         if was_down:
             return False  # 自动重复：原按键照常重复，钢琴音不重复触发
         if self._mod_down():
             return False  # Ctrl / Alt / Win 组合键不触发映射（按键本身照常生效）
+        if self.practice_active:
+            # 练习模式：把每一次物理按键上报给界面判定（无论是否已映射 / 是否开启本地音效）
+            self.q.put(("practice_key", vk))
+        if not self.enabled:
+            return False
+        notes = self._phys[vk]
+        if not notes:
+            return False
 
         # 只叠加本地音与录制：不注入任何按键，输出 = 物理键本身
         self._sound_notes(notes, True)
@@ -423,6 +432,7 @@ class Engine:
     def shutdown(self):
         self.recording = False
         self.playback_active = False
+        self.practice_active = False
         self.capture = None
         tid = self._hook_tid
         if tid:

@@ -25,11 +25,12 @@ from .library import KIND_LABELS, ScoreLibrary
 from .model import (
     CHORD_BY_LABEL, CHORD_PRESETS, NOTES, NOTE_SET, OCTAVE_GROUPS, default_mapping, match_chord, notes_label,
 )
+from .practice import PracticeSession, RATING_TITLES, mapping_lines
 from .score import Score, ScoreError, load_score, save_score
 from .ui_dialogs import ask_confirm, ask_text, show_alert
 from .ui_theme import MUTED, make_logo_pixmap, repolish
 from .ui_viewer import ScoreViewerDialog
-from .ui_widgets import KeyboardWidget, PianoKeyButton
+from .ui_widgets import KeyboardWidget, PianoKeyButton, PracticeTextView
 
 _KEEP = object()
 
@@ -76,6 +77,14 @@ class MainWindow(QMainWindow):
         self._stop_requested = False
         self._rec_ui_start = 0.0
         self._closing = False
+
+        # ---------------- 练习模式
+        self.practice_score: Score | None = None       # 当前选中的练习乐谱
+        self.practice_score_id: str | None = None      # 对应的乐谱库记录 id
+        self.practice_session: PracticeSession | None = None
+        self.practice_running = False
+        self._practice_prev_enabled = False            # 进入练习前的映射启用状态
+        self._practice_flash_serial = 0
 
         # ---------------- 界面
         self._build_ui()
@@ -148,7 +157,7 @@ class MainWindow(QMainWindow):
         header = QWidget()
         h = QHBoxLayout(header)
         h.setContentsMargins(4, 2, 4, 2)
-        h.setSpacing(12)
+        h.setSpacing(8)
         logo = QLabel()
         logo.setFixedSize(46, 46)
         logo.setPixmap(make_logo_pixmap(46))
@@ -186,9 +195,16 @@ class MainWindow(QMainWindow):
         self.nav_record_btn.setCursor(Qt.PointingHandCursor)
         self.nav_record_btn.setFocusPolicy(Qt.NoFocus)
         self.nav_record_btn.setToolTip("录制已映射按键的触发、按时间段回放或回放全部")
+        self.nav_practice_btn = QPushButton("练习模式")
+        self.nav_practice_btn.setObjectName("NavButton")
+        self.nav_practice_btn.setProperty("current", False)
+        self.nav_practice_btn.setCursor(Qt.PointingHandCursor)
+        self.nav_practice_btn.setFocusPolicy(Qt.NoFocus)
+        self.nav_practice_btn.setToolTip("练习模式：使用乐谱自带的按键映射，照着乐谱文本逐键弹奏")
         nav.addWidget(self.nav_main_btn)
         nav.addWidget(self.nav_scores_btn)
         nav.addWidget(self.nav_record_btn)
+        nav.addWidget(self.nav_practice_btn)
         h.addLayout(nav)
         h.addStretch(1)
 
@@ -207,7 +223,7 @@ class MainWindow(QMainWindow):
         self.enable_btn.setProperty("on", False)
         self.enable_btn.setCursor(Qt.PointingHandCursor)
         self.enable_btn.setFocusPolicy(Qt.NoFocus)
-        self.enable_btn.setMinimumWidth(236)
+        self.enable_btn.setMinimumWidth(204)
         self.enable_btn.setToolTip("启用后：按下的已映射物理按键仍然照常生效（输出与原按键一致），同时叠加触发本地钢琴音并录制。\n随时可以按 F8 启用 / 旁路。")
         h.addWidget(self.enable_btn)
 
@@ -215,7 +231,7 @@ class MainWindow(QMainWindow):
         self.stop_btn.setObjectName("StopButton")
         self.stop_btn.setCursor(Qt.PointingHandCursor)
         self.stop_btn.setFocusPolicy(Qt.NoFocus)
-        self.stop_btn.setMinimumWidth(186)
+        self.stop_btn.setMinimumWidth(156)
         self.stop_btn.setEnabled(False)
         self.stop_btn.setToolTip("立即停止当前回放（倒计时准备阶段也可以取消）")
         h.addWidget(self.stop_btn)
@@ -259,14 +275,16 @@ class MainWindow(QMainWindow):
         hot.setObjectName("Hint")
         f.addWidget(hot)
 
-        # ---------------- 页面栈：演奏主界面 / 乐谱库 / 录制与回放
+        # ---------------- 页面栈：演奏主界面 / 乐谱库 / 录制与回放 / 练习模式
         self.score_page = self._build_score_page()
         self.record_page = self._build_record_page()
+        self.practice_page = self._build_practice_page()
         self.pages = QStackedWidget()
         self.pages.setObjectName("Pages")
         self.pages.addWidget(self.main_page)
         self.pages.addWidget(self.score_page)
         self.pages.addWidget(self.record_page)
+        self.pages.addWidget(self.practice_page)
         outer.addWidget(self.pages, 1)
         outer.addWidget(footer)
 
@@ -458,6 +476,152 @@ class MainWindow(QMainWindow):
         v.addLayout(head)
 
         self._build_record_card(v)
+        return page
+
+    # ------------------------------------------------------------ 页面：练习模式
+    def _build_practice_page(self):
+        page = QWidget()
+        page.setObjectName("StackPage")
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(11)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(4, 2, 4, 2)
+        head.setSpacing(8)
+        bar = QFrame()
+        bar.setObjectName("AccentBar")
+        bar.setFixedSize(3, 16)
+        title = QLabel("练习模式")
+        title.setObjectName("PageTitle")
+        self.practice_badge = QLabel("未开始")
+        self.practice_badge.setObjectName("Badge")
+        head.addWidget(bar)
+        head.addWidget(title)
+        head.addSpacing(2)
+        head.addWidget(self.practice_badge)
+        head.addStretch(1)
+        tip = QLabel("使用乐谱自带的按键映射 · 照着乐谱文本逐键弹奏 · 弹对自动前进，弹错计数不前进")
+        tip.setObjectName("Hint")
+        head.addWidget(tip)
+        v.addLayout(head)
+
+        body = QHBoxLayout()
+        body.setSpacing(12)
+        body.setContentsMargins(0, 0, 0, 0)
+
+        # ---- 左：选择练习乐谱 + 乐谱按键配置
+        lcard, lv, lhead = self._card("练习乐谱")
+        self.practice_score_badge = QLabel("0 份可选")
+        self.practice_score_badge.setObjectName("Badge")
+        lhead.addSpacing(2)
+        lhead.addWidget(self.practice_score_badge)
+        lhead.addStretch(1)
+
+        self.practice_combo = QComboBox()
+        self.practice_combo.setFocusPolicy(Qt.NoFocus)
+        self.practice_combo.setCursor(Qt.PointingHandCursor)
+        self.practice_combo.setMaxVisibleItems(14)
+        self.practice_combo.setToolTip("从乐谱库选择要练习的乐谱（内置预设与导入 / 导出的乐谱）")
+        lv.addWidget(self.practice_combo)
+
+        self.practice_meta = QLabel("选择一份乐谱后即可开始练习。")
+        self.practice_meta.setObjectName("ScoreMeta")
+        self.practice_meta.setWordWrap(True)
+        lv.addWidget(self.practice_meta)
+
+        map_head = QHBoxLayout()
+        map_head.setSpacing(8)
+        map_title = QLabel("乐谱按键配置")
+        map_title.setObjectName("GroupTitle")
+        self.practice_map_info = QLabel("")
+        self.practice_map_info.setObjectName("Hint")
+        map_head.addWidget(map_title)
+        map_head.addStretch(1)
+        map_head.addWidget(self.practice_map_info)
+        lv.addLayout(map_head)
+
+        self.practice_map_edit = QPlainTextEdit()
+        self._style_score_text_edit(self.practice_map_edit)
+        self.practice_map_edit.setPlaceholderText("（这份乐谱没有按键映射）")
+        self.practice_map_edit.setMinimumHeight(150)
+        lv.addWidget(self.practice_map_edit, 1)
+
+        lhint = QLabel("开始练习时会临时把这份乐谱的按键映射应用到键盘（不改动你保存的映射），结束练习或离开页面后自动恢复原映射与映射开关。")
+        lhint.setObjectName("Hint")
+        lhint.setWordWrap(True)
+        lv.addWidget(lhint)
+        lcard.setMinimumWidth(300)
+        lcard.setMaximumWidth(400)
+        body.addWidget(lcard, 4)
+
+        # ---- 右：弹奏练习
+        rcard, rv, rhead = self._card("弹奏练习")
+        self.practice_state_badge = QLabel("未开始")
+        self.practice_state_badge.setObjectName("Badge")
+        self.practice_progress_badge = QLabel("0 / 0")
+        self.practice_progress_badge.setObjectName("Badge")
+        rhead.addSpacing(2)
+        rhead.addWidget(self.practice_state_badge)
+        rhead.addStretch(1)
+        rhead.addWidget(self.practice_progress_badge)
+
+        self.practice_title = QLabel("在左侧选择一份乐谱")
+        self.practice_title.setObjectName("ScoreTitle")
+        self.practice_title.setWordWrap(True)
+        rv.addWidget(self.practice_title)
+
+        ctrl = QHBoxLayout()
+        ctrl.setSpacing(6)
+        ctrl.setContentsMargins(0, 0, 0, 0)
+        self.practice_start_btn = QPushButton("▶ 开始练习")
+        self.practice_start_btn.setProperty("kind", "accent")
+        self.practice_start_btn.setCursor(Qt.PointingHandCursor)
+        self.practice_start_btn.setFocusPolicy(Qt.NoFocus)
+        self.practice_start_btn.setToolTip("临时应用乐谱的按键映射，并开始跟着乐谱文本弹奏")
+        self.practice_stop_btn = QPushButton("■ 结束练习")
+        self.practice_stop_btn.setCursor(Qt.PointingHandCursor)
+        self.practice_stop_btn.setFocusPolicy(Qt.NoFocus)
+        self.practice_stop_btn.setToolTip("结束本次练习并恢复原按键映射与映射开关（练习中按 F9 或 Esc 也可以结束）")
+        self.practice_stop_btn.setEnabled(False)
+        ctrl.addWidget(self.practice_start_btn)
+        ctrl.addWidget(self.practice_stop_btn)
+        ctrl.addStretch(1)
+        ctrl_tip = QLabel("练习中按 F9 / Esc 结束")
+        ctrl_tip.setObjectName("Hint")
+        ctrl.addWidget(ctrl_tip)
+        rv.addLayout(ctrl)
+
+        self.practice_stats = QLabel("进度 0 / 0  ·  正确率 100.0%  ·  错误 0 次  ·  用时 0.0 秒")
+        self.practice_stats.setObjectName("PracticeStats")
+        rv.addWidget(self.practice_stats)
+
+        self.practice_text = PracticeTextView()
+        self.practice_text.setToolTip("照着高亮的字符弹奏：金色 = 当前要弹的字符，绿色 = 已弹对，灰色 = 待弹")
+        rv.addWidget(self.practice_text, 1)
+
+        self.practice_next = QLabel("点击「开始练习」，照着乐谱文本依次按下键盘上的对应按键。")
+        self.practice_next.setObjectName("PracticeNext")
+        self.practice_next.setWordWrap(True)
+        rv.addWidget(self.practice_next)
+
+        self.practice_result = QLabel("")
+        self.practice_result.setObjectName("PracticeResult")
+        self.practice_result.setWordWrap(True)
+        self.practice_result.setVisible(False)
+        rv.addWidget(self.practice_result)
+
+        self.practice_keyboard = KeyboardWidget()
+        self.practice_keyboard.setToolTip("乐谱的按键映射：亮金色 = 下一个要按的键，暗金色 = 乐谱里映射的键")
+        rv.addWidget(self.practice_keyboard)
+
+        self.practice_key_hint = QLabel("键盘按乐谱配置高亮：金色 = 下一个要按的键，暗金 = 乐谱里映射的键。")
+        self.practice_key_hint.setObjectName("Hint")
+        self.practice_key_hint.setWordWrap(True)
+        rv.addWidget(self.practice_key_hint)
+
+        body.addWidget(rcard, 6)
+        v.addLayout(body, 1)
         return page
 
     # ------------------------------------------------------------ 卡片：映射编辑
@@ -719,6 +883,11 @@ class MainWindow(QMainWindow):
         self.lib_play_btn.setCursor(Qt.PointingHandCursor)
         self.lib_play_btn.setFocusPolicy(Qt.NoFocus)
         self.lib_play_btn.setToolTip("按乐谱内嵌的映射与按键序列直接回放")
+        self.lib_practice_btn = QPushButton("练习乐谱")
+        self.lib_practice_btn.setProperty("kind", "accent")
+        self.lib_practice_btn.setCursor(Qt.PointingHandCursor)
+        self.lib_practice_btn.setFocusPolicy(Qt.NoFocus)
+        self.lib_practice_btn.setToolTip("进入练习模式：使用这份乐谱的按键映射，照着乐谱文本逐键弹奏")
         self.lib_view_btn = QPushButton("查看乐谱")
         self.lib_view_btn.setCursor(Qt.PointingHandCursor)
         self.lib_view_btn.setFocusPolicy(Qt.NoFocus)
@@ -736,6 +905,7 @@ class MainWindow(QMainWindow):
         self.lib_delete_btn.setFocusPolicy(Qt.NoFocus)
         self.lib_delete_btn.setToolTip("从乐谱库删除这份导入 / 导出的乐谱（内置预设不可删除）")
         btns.addWidget(self.lib_play_btn)
+        btns.addWidget(self.lib_practice_btn)
         btns.addWidget(self.lib_view_btn)
         btns.addWidget(self.lib_apply_btn)
         btns.addWidget(self.lib_restore_btn)
@@ -796,8 +966,13 @@ class MainWindow(QMainWindow):
         self.nav_main_btn.clicked.connect(lambda checked=False: self._show_page(0))
         self.nav_scores_btn.clicked.connect(lambda checked=False: self._show_page(1))
         self.nav_record_btn.clicked.connect(lambda checked=False: self._show_page(2))
+        self.nav_practice_btn.clicked.connect(lambda checked=False: self._show_page(3))
+        self.practice_combo.currentIndexChanged.connect(self._on_practice_score_changed)
+        self.practice_start_btn.clicked.connect(lambda checked=False: self._start_practice())
+        self.practice_stop_btn.clicked.connect(lambda checked=False: self._stop_practice())
         self.lib_import_btn.clicked.connect(lambda checked=False: self._import_score())
         self.lib_play_btn.clicked.connect(lambda checked=False: self._start_score_playback())
+        self.lib_practice_btn.clicked.connect(lambda checked=False: self._practice_from_library())
         self.lib_view_btn.clicked.connect(lambda checked=False: self._open_score_viewer())
         self.lib_apply_btn.clicked.connect(lambda checked=False: self._apply_score_mapping())
         self.lib_restore_btn.clicked.connect(lambda checked=False: self._restore_mapping())
@@ -925,7 +1100,8 @@ class MainWindow(QMainWindow):
     def _refresh_controls(self):
         busy = self._is_busy_playback()
         capturing = self._capture is not None
-        idle = (not busy) and (not capturing)
+        practicing = bool(self.practice_running)
+        idle = (not busy) and (not capturing) and (not practicing)
         has_events = bool(self.record_events)
         sel = self._selected_record_range() is not None
         recording = bool(self.engine.recording)
@@ -955,11 +1131,23 @@ class MainWindow(QMainWindow):
         detail_entry = self.library.get_entry(self._detail_entry_id) if self._detail_entry_id else None
         self.lib_import_btn.setEnabled(idle)
         self.lib_play_btn.setEnabled(idle and has_lib and bool(self.score_schedule))
+        self.lib_practice_btn.setEnabled(
+            idle and self._lib_score is not None and bool(self._lib_score.events)
+        )
         self.lib_view_btn.setEnabled(idle and self._lib_score is not None)
         self.lib_apply_btn.setEnabled(idle and has_lib and bool(self._lib_score.mapping))
         self.lib_restore_btn.setEnabled(idle and bool(self._restore_stack))
         self.lib_delete_btn.setEnabled(idle and detail_entry is not None and not detail_entry.is_preset)
         self.export_btn.setEnabled(idle)
+        # 练习模式
+        has_practice = (
+            self.practice_score is not None
+            and self.practice_session is not None
+            and bool(self.practice_session.steps)
+        )
+        self.practice_combo.setEnabled(idle and self.practice_combo.count() > 0)
+        self.practice_start_btn.setEnabled(idle and has_practice)
+        self.practice_stop_btn.setEnabled(practicing)
         # 按键映射方案（主界面）
         has_scheme = self._selected_scheme_index() is not None
         has_mapping = any(self.mapping.values())
@@ -1005,8 +1193,13 @@ class MainWindow(QMainWindow):
             self._handle_capture_cancelled()
         elif kind == "record":
             self._handle_record_event(msg[1], int(msg[2]), tuple(msg[3]))
+        elif kind == "practice_key":
+            self._handle_practice_key(int(msg[1]))
         elif kind == "stop_playback":
-            self._request_stop_playback()
+            if self.practice_running:
+                self._stop_practice()
+            else:
+                self._request_stop_playback()
         elif kind == "playback_done":
             self._on_playback_done()
 
@@ -1030,7 +1223,12 @@ class MainWindow(QMainWindow):
 
     def _on_engine_enabled(self, enabled: bool):
         self._refresh_enable_ui()
-        if self.engine.recording:
+        if self.practice_running:
+            if enabled:
+                self._set_status("练习中 · 声音已开启：弹对的键会按乐谱映射发声（F8 可切换旁路，按键计数不受影响）。", "warn")
+            else:
+                self._set_status("练习中 · 已旁路本地音效：仍会记录你按下的键并判定对错，只是不发声（再按 F8 恢复声音）。", "warn")
+        elif self.engine.recording:
             if enabled:
                 self._set_status("正在录制 · 映射已启用：按下的已映射按键照常生效，同时被记录并触发钢琴音（F8 可旁路）。", "warn")
             else:
@@ -1471,6 +1669,8 @@ class MainWindow(QMainWindow):
             self._update_record_button()
         if self.playback.is_playing():
             self._update_play_button()
+        if self.practice_running and self.practice_session is not None:
+            self._refresh_practice_stats()
 
     def _request_stop_playback(self):
         if self._precount_left > 0 or self._pending_play is not None:
@@ -1701,7 +1901,10 @@ class MainWindow(QMainWindow):
 
     # ============================================================ 乐谱库页面
     def _show_page(self, index: int):
-        index = index if index in (0, 1, 2) else 0
+        index = index if index in (0, 1, 2, 3) else 0
+        prev = self.pages.currentIndex()
+        if prev == 3 and index != 3 and self.practice_running:
+            self._stop_practice(quiet=True)
         self.pages.setCurrentIndex(index)
         self._update_nav_buttons()
         if index == 1:
@@ -1711,6 +1914,10 @@ class MainWindow(QMainWindow):
                 self._on_library_current_changed(cur, None)
         elif index == 2:
             self._refresh_record_ui()
+        elif index == 3:
+            select_id = self.practice_score_id or self._current_lib_id
+            self._refresh_practice_combo(select_id)
+            self._refresh_practice_ui()
         self._refresh_controls()
 
     def _update_nav_buttons(self):
@@ -1719,6 +1926,7 @@ class MainWindow(QMainWindow):
             (self.nav_main_btn, idx == 0),
             (self.nav_scores_btn, idx == 1),
             (self.nav_record_btn, idx == 2),
+            (self.nav_practice_btn, idx == 3),
         ):
             if bool(btn.property("current")) != on:
                 btn.setProperty("current", on)
@@ -2050,6 +2258,294 @@ class MainWindow(QMainWindow):
         else:
             self._set_status("已还原为%s。" % label, "ok")
 
+    # ============================================================ 练习模式
+    def _practice_from_library(self):
+        """乐谱库页面的「练习乐谱」：带着所选乐谱跳到练习模式页面。"""
+        if self._is_busy_playback() or self._capture is not None:
+            return
+        eid = self._detail_entry_id
+        if not eid:
+            self._set_status("请先在乐谱列表中选择一份乐谱。", "warn")
+            return
+        self.practice_score_id = eid
+        self._show_page(3)
+
+    def _refresh_practice_combo(self, select_id=None):
+        """刷新练习乐谱下拉框（内置预设 + 乐谱库导入 / 导出记录）。"""
+        entries = self.library.entries()
+        self.practice_combo.blockSignals(True)
+        self.practice_combo.clear()
+        target = -1
+        for i, entry in enumerate(entries):
+            tag = KIND_LABELS.get(entry.kind, entry.kind)
+            self.practice_combo.addItem("%s（%s · %d 个事件）" % (entry.name, tag, entry.events), entry.id)
+            if select_id is not None and entry.id == select_id:
+                target = i
+        if target < 0 and entries:
+            target = 0
+        if target >= 0:
+            self.practice_combo.setCurrentIndex(target)
+        self.practice_combo.blockSignals(False)
+        self.practice_score_badge.setText("%d 份可选" % len(entries))
+        if target >= 0:
+            self._load_practice_score(entries[target].id)
+        else:
+            self._set_practice_score(None)
+
+    def _load_practice_score(self, entry_id: str):
+        if self.practice_running:
+            self._stop_practice(quiet=True)
+        entry = self.library.get_entry(entry_id) if entry_id else None
+        if entry is None:
+            self.practice_score_id = None
+            self._set_practice_score(None)
+            return
+        try:
+            sc = self.library.load(entry_id)
+        except ScoreError as exc:
+            self.practice_score_id = None
+            self._set_practice_score(None)
+            self._set_status("无法打开练习乐谱《%s》：%s" % (entry.name, exc), "error")
+            return
+        self.practice_score_id = entry_id
+        self._set_practice_score(sc)
+
+    def _set_practice_score(self, sc: Score | None):
+        """把某份乐谱设为当前练习乐谱（只重建练习会话，不改动当前键盘映射）。"""
+        self.practice_score = sc
+        self.practice_session = PracticeSession(sc) if sc is not None else None
+        self.practice_result.setVisible(False)
+        self.practice_result.setText("")
+        if sc is None:
+            self.practice_title.setText("在左侧选择一份乐谱")
+            self.practice_meta.setText("乐谱库中没有可用的乐谱。")
+            self.practice_map_info.setText("")
+            self.practice_map_edit.setPlainText("")
+            self.practice_text.set_content([])
+            self.practice_keyboard.set_state({}, None)
+            self._set_practice_state("未开始")
+            self._refresh_practice_ui()
+            self._refresh_controls()
+            return
+        sess = self.practice_session
+        steps = sess.steps if sess is not None else []
+        extra = (" · 回放曲目《%s》" % sc.song) if sc.song else ""
+        self.practice_title.setText("《%s》" % sc.name)
+        self.practice_meta.setText(
+            "%d 个按键事件 · %d 个可弹字符 · 时长 %.2f 秒%s"
+            % (len(sc.events), len(steps), sc.duration, extra)
+        )
+        lines = mapping_lines(sc.mapping)
+        self.practice_map_info.setText("共 %d 键" % len(lines))
+        self.practice_map_edit.setPlainText("\n".join(lines))
+        self.practice_map_edit.setPlaceholderText("（这份乐谱没有按键映射）")
+        self.practice_text.set_content([s.char for s in steps])
+        self.practice_keyboard.set_state(sc.mapping, None)
+        self._set_practice_state("未开始")
+        self._refresh_practice_ui()
+        self._refresh_controls()
+
+    def _on_practice_score_changed(self, idx: int):
+        if idx < 0:
+            return
+        entry_id = self.practice_combo.itemData(idx)
+        if entry_id is None:
+            return
+        if entry_id == self.practice_score_id and self.practice_score is not None:
+            return
+        if self.practice_running:
+            self._stop_practice(quiet=True)
+        self._load_practice_score(str(entry_id))
+
+    def _set_practice_state(self, text: str):
+        self.practice_state_badge.setText(text)
+        self.practice_badge.setText(text)
+
+    @staticmethod
+    def _practice_token_label(token: str) -> str:
+        if token == "␣":
+            return "「空格」"
+        if token == "↵":
+            return "「回车」"
+        if token.startswith("‹"):
+            return token
+        return "「%s」" % token
+
+    def _refresh_practice_stats(self):
+        sess = self.practice_session
+        if sess is None:
+            self.practice_progress_badge.setText("0 / 0")
+            self.practice_stats.setText("进度 0 / 0  ·  正确率 100.0%  ·  错误 0 次  ·  用时 0.0 秒")
+            return
+        self.practice_progress_badge.setText("%d / %d" % (sess.index, sess.total))
+        self.practice_stats.setText(
+            "进度 %d / %d  ·  正确率 %.1f%%  ·  错误 %d 次  ·  用时 %.1f 秒"
+            % (sess.index, sess.total, sess.accuracy, sess.errors, sess.elapsed())
+        )
+
+    def _refresh_practice_ui(self):
+        sess = self.practice_session
+        sc = self.practice_score
+        self._refresh_practice_stats()
+        if sess is None or sc is None:
+            self.practice_next.setText("请先在左侧选择一份包含按键事件的乐谱。")
+            if not self.practice_running:
+                self.practice_keyboard.set_state({}, None)
+                self.practice_start_btn.setText("▶ 开始练习")
+            return
+        mapping = sc.mapping or {}
+        total = sess.total
+        if self.practice_running and sess.current is not None:
+            cur = sess.current
+            notes_text = " · ".join(cur.notes) if cur.notes else "无音"
+            self.practice_next.setText(
+                "下一个按键：%s   %s  →  %s" % (cur.key, self._practice_token_label(cur.char), notes_text)
+            )
+            self.practice_keyboard.set_state(mapping, cur.vk)
+            self.practice_start_btn.setText("▶ 开始练习")
+        elif sess.finished:
+            self.practice_next.setText(
+                "全部 %d 个按键已弹完 —— 可点「重新开始」再练一次，或在左侧换一份乐谱。" % total
+            )
+            self.practice_keyboard.set_state(mapping, None)
+            self.practice_start_btn.setText("↻ 重新开始")
+        else:
+            if sess.index > 0:
+                self.practice_next.setText(
+                    "练习已暂停在 %d / %d —— 点「重新开始」重新计时并从头弹奏。" % (sess.index, total)
+                )
+                self.practice_start_btn.setText("↻ 重新开始")
+            else:
+                self.practice_next.setText("点击「开始练习」，照着乐谱文本依次按下键盘上的对应按键。")
+                self.practice_start_btn.setText("▶ 开始练习")
+            self.practice_keyboard.set_state(mapping, None)
+
+    def _restore_practice_engine(self):
+        """结束 / 完成练习：恢复练习前的按键映射、钩子映射与启用状态。"""
+        self.engine.set_practice_active(False)
+        self.engine.update_bindings(self.mapping)
+        self.engine.set_enabled(self._practice_prev_enabled)
+        self._refresh_enable_ui()
+
+    def _start_practice(self):
+        if self._is_busy_playback() or self._capture is not None or self.practice_running:
+            return
+        sc = self.practice_score
+        sess = self.practice_session
+        if sc is None or sess is None or not sess.steps:
+            self._set_status("请先在左侧选择一份包含按键事件的乐谱。", "warn")
+            return
+        if self.engine.recording:
+            self._stop_recording(quiet=True)
+        self._practice_flash_serial += 1
+        self._practice_prev_enabled = bool(self.engine.enabled)
+        # 临时把乐谱自带的按键映射绑定到引擎（不改动 self.mapping / 用户配置）
+        self.engine.update_bindings(sc.mapping)
+        self.engine.set_practice_active(True)
+        if not self.engine.enabled:
+            self.engine.set_enabled(True)
+            self._refresh_enable_ui()
+        sess.start()
+        self.practice_running = True
+        self.practice_result.setVisible(False)
+        self.practice_result.setText("")
+        self.practice_text.set_state(0, False)
+        self._set_practice_state("进行中")
+        self._refresh_practice_ui()
+        self._refresh_controls()
+        first = sess.current
+        self._set_status(
+            "练习开始 · 已临时应用乐谱《%s》的按键映射（不改动你保存的映射）· 请按 %s 键开始，F9 / Esc 结束。"
+            % (sc.name, first.key), "warn",
+        )
+
+    def _stop_practice(self, quiet: bool = False):
+        if not self.practice_running:
+            return
+        self.practice_running = False
+        self._practice_flash_serial += 1
+        sess = self.practice_session
+        if sess is not None:
+            sess.stop()
+        self._restore_practice_engine()
+        if sess is not None:
+            self.practice_text.set_state(sess.index, False)
+        touched = sess is not None and (sess.index > 0 or sess.errors > 0)
+        self._set_practice_state("已结束" if touched else "未开始")
+        self._refresh_practice_ui()
+        self._refresh_controls()
+        if not quiet and sess is not None:
+            self.practice_result.setText(
+                "已结束练习：完成 %d / %d 个按键 · 正确率 %.1f%% · 错误 %d 次。"
+                % (sess.index, sess.total, sess.accuracy, sess.errors)
+            )
+            self.practice_result.setVisible(True)
+            self._set_status(
+                "已结束练习 · 已恢复原按键映射与映射开关（进度 %d / %d）。" % (sess.index, sess.total), "info"
+            )
+
+    def _complete_practice(self):
+        sess = self.practice_session
+        sc = self.practice_score
+        if sess is None or not sess.finished:
+            return
+        self.practice_running = False
+        self._practice_flash_serial += 1
+        self._restore_practice_engine()
+        self.practice_text.set_state(sess.total, False)
+        self._set_practice_state("已完成")
+        s = sess.summary()
+        rating = s["rating"]
+        rating_title = RATING_TITLES.get(rating, "")
+        name = sc.name if sc is not None else "乐谱"
+        line = "完成《%s》！用时 %.1f 秒 · 正确率 %.1f%% · 错误 %d 次 · 评级 %s%s" % (
+            name, s["elapsed"], s["accuracy"], s["errors"], rating,
+            ("（%s）" % rating_title) if rating_title else "",
+        )
+        self.practice_result.setText(line)
+        self.practice_result.setVisible(True)
+        self._refresh_practice_ui()
+        self._refresh_controls()
+        self._set_status(line + " · 原按键映射已恢复。", "ok")
+
+    def _handle_practice_key(self, vk: int):
+        sess = self.practice_session
+        if not self.practice_running or sess is None:
+            return
+        verdict = sess.handle_key(vk)
+        if verdict == "ignored":
+            return
+        if verdict == "finished":
+            self._complete_practice()
+            return
+        if verdict == "correct":
+            self.practice_text.set_state(sess.index, False)
+            self._refresh_practice_ui()
+            cur = sess.current
+            self._set_status(
+                "弹对了！进度 %d / %d → 接下来按 %s 键（%s）。"
+                % (sess.index, sess.total, cur.key, self._practice_token_label(cur.char)), "ok",
+            )
+            return
+        # 按错：不前进、错误 +1，当前字符短暂闪红
+        self.practice_text.set_state(sess.index, True)
+        self._refresh_practice_ui()
+        cur = sess.current
+        self._practice_flash_serial += 1
+        serial = self._practice_flash_serial
+        QTimer.singleShot(170, lambda s=serial: self._clear_practice_flash(s))
+        self._set_status(
+            "弹错了：你按的是 %s，应该按 %s 键弹%s（累计错误 %d 次）。"
+            % (keys.vk_name(vk), cur.key, self._practice_token_label(cur.char), sess.errors), "warn",
+        )
+
+    def _clear_practice_flash(self, serial: int):
+        if self._closing or serial != self._practice_flash_serial:
+            return
+        sess = self.practice_session
+        if self.practice_running and sess is not None:
+            self.practice_text.set_state(sess.index, False)
+
     # ============================================================ 系统托盘（后台运行）
     def _init_tray(self):
         if not self._tray_enabled:
@@ -2172,6 +2668,11 @@ class MainWindow(QMainWindow):
             pass
         try:
             self._cancel_capture()
+        except Exception:
+            pass
+        try:
+            if self.practice_running:
+                self._stop_practice(quiet=True)
         except Exception:
             pass
         try:

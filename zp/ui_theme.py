@@ -190,6 +190,11 @@ QScrollArea#RollScroll > QWidget > QWidget { background-color: #10141d; }
 QLabel#ViewerDetail { color: #eef2fa; font-size: 13px; font-weight: 600; }
 QLabel#GroupTitle { color: #d6deee; font-size: 13px; font-weight: 700; }
 QLabel#GroupRange { color: #77839c; font-size: 11px; font-weight: 600; }
+
+/* ---------------- 练习模式 */
+QLabel#PracticeStats { color: #dbe3f3; font-size: 13px; font-weight: 700; }
+QLabel#PracticeNext { color: #ffd77a; font-size: 13px; font-weight: 700; }
+QLabel#PracticeResult { background-color: #11241e; border: 1px solid #2b6654; border-radius: 8px; padding: 6px 10px; color: #84f2c9; font-size: 12px; font-weight: 700; }
 QLabel#KeyMini { background-color: #0f141e; border: 1px solid #2c3853; border-radius: 6px; padding: 2px 6px; color: #ffd77a; font-size: 12px; font-weight: 800; }
 """)
 

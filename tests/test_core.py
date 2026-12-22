@@ -801,5 +801,241 @@ class TestAudioBackend(unittest.TestCase):
             s.close()
 
 
+class TestPracticeCore(unittest.TestCase):
+    """练习模式核心：按键步骤、状态机（对 / 错 / 进度 / 正确率 / 评级 / 计时）与引擎上报。"""
+
+    @staticmethod
+    def _small_score():
+        from zp.score import Score
+        return Score(
+            name="小练习",
+            mapping={0x47: ["G3", "B3", "D4", "G4"], 0x44: ["C3", "E3", "G3", "C4"]},
+            events=[{"t": 0.0, "vk": 0x47}, {"t": 0.36, "vk": 0x47}, {"t": 0.72, "vk": 0x44}],
+        )
+
+    def test_build_steps_from_preset_matches_text(self):
+        from zp.library import preset_scores
+        from zp.practice import build_steps
+        poem = preset_scores()[0][1]
+        steps = build_steps(poem)
+        self.assertEqual(len(steps), 42)
+        self.assertEqual(len(steps), len(poem.events))
+        self.assertEqual("".join(s.char for s in steps), poem.text.replace("\n", "↵"))
+        self.assertEqual(steps[0].vk, poem.events[0]["vk"])
+        # 有映射的键：步骤的 notes 与乐谱映射完全一致（同键同音）
+        for s in steps:
+            self.assertEqual(s.notes, tuple(poem.mapping.get(s.vk, ())))
+        # 换行：显示为 ↵、物理键为回车、不在映射中（休止）
+        newlines = [s for s in steps if s.char == "↵"]
+        self.assertEqual(len(newlines), 5)
+        self.assertTrue(all(s.vk == 0x0D and s.notes == () for s in newlines))
+        code = preset_scores()[1][1]
+        code_steps = build_steps(code)
+        self.assertEqual(len(code_steps), 30)
+        self.assertEqual("".join(s.char for s in code_steps), code.text)
+        plus = [s for s in code_steps if s.char == "+"]
+        self.assertEqual(len(plus), 2)
+        self.assertEqual(plus[0].vk, 0x6B)                    # 「+」对应小键盘加号（text_to_vks）
+        self.assertEqual(code_steps[0].notes, tuple(code.mapping[code_steps[0].vk]))
+
+    def test_build_steps_special_tokens(self):
+        from zp.practice import build_steps, display_token
+        from zp.score import Score
+        self.assertEqual(display_token(0x20), "␣")
+        self.assertEqual(display_token(0x0D), "↵")
+        self.assertEqual(display_token(0x09), "‹Tab›")
+        self.assertEqual(display_token(0x41), "a")
+        sc = Score(name="t", mapping={0x20: ["C4"], 0x09: ["D4"]},
+                   events=[{"t": 0.0, "vk": 0x20}, {"t": 0.1, "vk": 0x09}, {"t": 0.2, "vk": 0x41}])
+        steps = build_steps(sc)
+        self.assertEqual([s.char for s in steps], ["␣", "‹Tab›", "a"])
+        self.assertEqual(steps[0].notes, ("C4",))
+        self.assertEqual(steps[1].notes, ("D4",))
+        self.assertEqual(steps[2].notes, ())                 # 不在映射里：仍可练习，只是不发声
+        self.assertEqual(build_steps(None), [])
+        self.assertEqual(build_steps(Score(name="空")), [])
+
+    def test_mapping_lines(self):
+        from zp.library import preset_scores
+        from zp.practice import mapping_lines
+        poem = preset_scores()[0][1]
+        lines = mapping_lines(poem.mapping)
+        self.assertEqual(len(lines), len(poem.mapping))
+        self.assertIn("A  →  G3 · B3 · D4 · G4", lines)
+        self.assertIn(".  →  C3 · E3 · G3 · C4", lines)
+        self.assertTrue(all("→" in ln for ln in lines))
+        self.assertEqual(mapping_lines({}), [])
+
+    def test_session_flow_accuracy_rating(self):
+        from zp.practice import PracticeSession
+        clock = FakeClock(10.0)
+        sess = PracticeSession(self._small_score(), clock=clock)
+        self.assertEqual(sess.total, 3)
+        self.assertEqual([s.char for s in sess.steps], ["g", "g", "d"])
+        self.assertEqual([s.key for s in sess.steps], ["G", "G", "D"])
+        self.assertEqual(sess.handle_key(0x47), "ignored")     # 未开始
+        self.assertFalse(sess.finished)
+        self.assertEqual(sess.elapsed(), 0.0)
+
+        self.assertTrue(sess.start())
+        self.assertTrue(sess.running)
+        self.assertEqual(sess.current.vk, 0x47)
+        self.assertEqual(sess.percent, 0.0)
+
+        # 按错：错误 +1，不前进
+        self.assertEqual(sess.handle_key(A), "wrong")
+        self.assertEqual(sess.errors, 1)
+        self.assertEqual(sess.index, 0)
+        self.assertEqual(sess.last_wrong_vk, A)
+        self.assertEqual(sess.accuracy, 0.0)
+        self.assertEqual(sess.handle_key(0x110), "ignored")   # 非法键不计入
+        self.assertEqual(sess.handle_key(-1), "ignored")
+        self.assertEqual(sess.errors, 1)
+
+        clock.t = 11.0
+        self.assertEqual(sess.handle_key(0x47), "correct")
+        self.assertEqual(sess.index, 1)
+        self.assertEqual(sess.correct, 1)
+        self.assertEqual(sess.accuracy, 50.0)
+        self.assertIsNone(sess.last_wrong_vk)
+        self.assertAlmostEqual(sess.percent, 100.0 / 3, places=3)
+        self.assertAlmostEqual(sess.elapsed(), 1.0, places=3)
+
+        clock.t = 11.5
+        self.assertEqual(sess.handle_key(0x47), "correct")
+        self.assertEqual(sess.index, 2)
+        clock.t = 12.2
+        self.assertEqual(sess.handle_key(0x44), "finished")
+        self.assertTrue(sess.finished)
+        self.assertFalse(sess.running)
+        self.assertEqual(sess.index, 3)
+        self.assertEqual(sess.percent, 100.0)
+        self.assertEqual(sess.attempts, 4)
+        self.assertEqual(sess.accuracy, 75.0)
+        self.assertAlmostEqual(sess.elapsed(), 2.2, places=3)   # 完成后固定
+        clock.t = 99.0
+        self.assertAlmostEqual(sess.elapsed(), 2.2, places=3)
+        self.assertEqual(sess.rating(), "B")
+        summary = sess.summary()
+        self.assertEqual(summary["done"], 3)
+        self.assertEqual(summary["errors"], 1)
+        self.assertEqual(summary["rating"], "B")
+        self.assertTrue(summary["finished"])
+        self.assertEqual(sess.handle_key(0x44), "ignored")     # 已结束不再处理
+        self.assertIsNone(sess.current)
+
+        # 重新开始：清零重来
+        clock.t = 100.0
+        self.assertTrue(sess.start())
+        self.assertEqual((sess.index, sess.correct, sess.errors), (0, 0, 0))
+        self.assertFalse(sess.finished)
+        self.assertTrue(sess.running)
+        clock.t = 101.0
+        self.assertAlmostEqual(sess.elapsed(), 1.0, places=3)
+        for vk, expect in ((0x47, "correct"), (0x47, "correct"), (0x44, "finished")):
+            self.assertEqual(sess.handle_key(vk), expect)
+        self.assertEqual(sess.rating(), "S")                   # 零失误完成
+        self.assertEqual(sess.accuracy, 100.0)
+
+    def test_rating_thresholds_and_stop(self):
+        from zp.practice import PracticeSession
+        # 空乐谱不能开始
+        from zp.score import Score
+        empty = PracticeSession(Score(name="空"))
+        self.assertFalse(empty.start())
+        self.assertEqual(empty.handle_key(0x47), "ignored")
+        self.assertEqual(empty.rating(), "")
+
+        # 停在中途：未完成无评级，耗时停在停止时刻
+        clock = FakeClock(5.0)
+        sess = PracticeSession(self._small_score(), clock=clock)
+        sess.start()
+        clock.t = 6.0
+        self.assertEqual(sess.handle_key(0x47), "correct")
+        sess.stop()
+        self.assertFalse(sess.running)
+        self.assertFalse(sess.finished)
+        clock.t = 20.0
+        self.assertAlmostEqual(sess.elapsed(), 1.0, places=3)
+        self.assertEqual(sess.rating(), "")
+        self.assertEqual(sess.handle_key(0x47), "ignored")
+
+        # A：正确率 ≥ 90%；B：≥ 75%；C：其余
+        def run(errors, total=20):
+            from zp.score import Score as S
+            sc = S(name="t", mapping={0x47: ["C4"]}, events=[{"t": 0.0, "vk": 0x47}] * total)
+            clock2 = FakeClock(1.0)
+            p = PracticeSession(sc, clock=clock2)
+            p.start()
+            for _ in range(errors):
+                self.assertEqual(p.handle_key(0x53), "wrong")
+            for i in range(total):
+                verdict = p.handle_key(0x47)
+                self.assertEqual(verdict, "finished" if i == total - 1 else "correct")
+            return p
+
+        self.assertEqual(run(0).rating(), "S")
+        self.assertEqual(run(1).rating(), "A")     # 20/21 ≈ 95.2%
+        self.assertEqual(run(5).rating(), "B")     # 20/25 = 80%
+        self.assertEqual(run(9).rating(), "C")     # 20/29 ≈ 69.0%
+        self.assertEqual(run(1).accuracy, 100.0 * 20 / 21)
+
+    def test_engine_practice_events(self):
+        engine = Engine(sound=FakeSound(), mod_down=lambda: False)
+        engine.update_bindings({A: ["C4"], 0x42: ["D4"]})
+        engine.set_enabled(True)
+        # 未进入练习：按键不上报 practice_key
+        self.assertFalse(engine.handle(A, False))
+        self.assertFalse(engine.handle(A, True))
+        engine.q = queue.Queue()
+        engine.sound.on.clear(); engine.sound.off.clear()
+        engine.set_practice_active(True)
+        self.assertTrue(engine.practice_active)
+
+        # 练习按键：不吞键、上报 practice_key、按乐谱映射发声
+        self.assertFalse(engine.handle(A, False))
+        self.assertEqual(engine.sound.on, [60])
+        self.assertFalse(engine.handle(A, False))             # 自动重复不重复上报
+        self.assertEqual(drain(engine.q), [("practice_key", A)])
+        self.assertFalse(engine.handle(A, True))
+
+        # 未映射键也会上报（供界面判错），但不发声
+        self.assertFalse(engine.handle(K, False))
+        self.assertFalse(engine.handle(K, True))
+        self.assertEqual(drain(engine.q), [("practice_key", K)])
+
+        # 关闭本地音效（旁路）：按键仍计数上报，只是不发声
+        engine.set_enabled(False)
+        engine.sound.on.clear()
+        self.assertFalse(engine.handle(0x42, False))
+        self.assertFalse(engine.handle(0x42, True))
+        self.assertEqual(engine.sound.on, [])
+        self.assertEqual(drain(engine.q), [("practice_key", 0x42)])
+
+        # Ctrl / Alt / Win 组合键：不计数（照常给系统）
+        engine.set_enabled(True)
+        engine._mod_down = lambda: True
+        self.assertFalse(engine.handle(A, False))
+        self.assertFalse(engine.handle(A, True))
+        self.assertEqual(drain(engine.q), [])
+        engine._mod_down = lambda: False
+
+        # 练习中 F9 / Esc：请求界面结束练习（不吞键）
+        self.assertFalse(engine.handle(keys.VK_F9, False))
+        self.assertFalse(engine.handle(keys.VK_F9, True))
+        self.assertEqual(drain(engine.q), [("stop_playback",)])
+        self.assertFalse(engine.handle(keys.VK_ESCAPE, False))
+        self.assertFalse(engine.handle(keys.VK_ESCAPE, True))
+        self.assertEqual(drain(engine.q), [("stop_playback",)])
+
+        # 退出练习：不再上报
+        engine.set_practice_active(False)
+        self.assertFalse(engine.handle(A, False))
+        self.assertFalse(engine.handle(A, True))
+        self.assertEqual(drain(engine.q), [])
+        engine.shutdown()
+        self.assertFalse(engine.practice_active)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
